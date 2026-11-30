@@ -45,9 +45,9 @@ use Orboni\Plugin\J2commerce\PaymentOrboni\Sync;
  * cart, stock and coupons), the plugin makes an Orboni checkout session and
  * the buyer goes to its payment page, picks a coin and pays to the store's
  * own wallet. The order is marked paid by the signed webhook, by reading the
- * session back when the buyer returns, or by the cron, whichever comes first
- * ({@see Sync}). The cart is kept until then, so a buyer who leaves the
- * payment page can still pay another way.
+ * order's pages back when the buyer returns or presses the button again, or
+ * by the cron, whichever comes first ({@see Sync}). The cart is kept until
+ * then, so a buyer who leaves the payment page can still pay another way.
  */
 final class PaymentOrboni extends CMSPlugin implements SubscriberInterface
 {
@@ -217,7 +217,9 @@ final class PaymentOrboni extends CMSPlugin implements SubscriberInterface
 
         $result = $this->paymentPage((string) $order->order_id);
         if (isset($result['error'])) {
-            (new Sync($this))->note((string) $order->order_id, Text::sprintf('PLG_J2COMMERCE_PAYMENT_ORBONI_NOTE_NO_PAGE', $result['error']));
+            if (empty($result['keep'])) {
+                (new Sync($this))->note((string) $order->order_id, Text::sprintf('PLG_J2COMMERCE_PAYMENT_ORBONI_NOTE_NO_PAGE', $result['error']));
+            }
 
             return ['error' => $result['error']];
         }
@@ -227,22 +229,31 @@ final class PaymentOrboni extends CMSPlugin implements SubscriberInterface
 
     /**
      * Where the buyer goes: `url` (the payment page, or the confirmation page
-     * of an order already paid or on its way), or `error`, a sentence for them.
+     * of an order already paid or on its way), or `error`, a sentence for
+     * them (with `keep` when the order's pages could not be read: nothing is
+     * made then, and the order is left as it is).
      *
-     * @return array{url?: string, error?: string}
+     * @return array{url?: string, error?: string, keep?: bool}
      */
     private function paymentPage(string $orderId): array
     {
         $unavailable = Text::_('PLG_J2COMMERCE_PAYMENT_ORBONI_ERROR_UNAVAILABLE');
         $secret = $this->secretKey();
-        $state = State::get($orderId);
-        if ($secret === '' || $state === null) {
+        $order = State::order($orderId);
+        if ($secret === '' || $order === null) {
             return ['error' => $unavailable];
         }
-        $order = $state['order'];
+
+        // Every page made so far read first: a buyer may have paid one of them.
+        $sync = new Sync($this);
+        if (\in_array($sync->check($orderId), [Sync::BUSY, Sync::UNAVAILABLE, Sync::FAILED], true)) {
+            return ['error' => Text::_('PLG_J2COMMERCE_PAYMENT_ORBONI_ERROR_CHECK'), 'keep' => true];
+        }
+        $record = State::get($orderId) ?? State::DEFAULTS + ['expires_at' => 0, 'checked_at' => 0, 'settled_at' => 0];
+        $order = State::order($orderId) ?? $order;
 
         // Paid, or money on its way: nothing more to pay.
-        if ($state['paid_session'] !== '' || OrderStatusHelper::getType((int) $order['order_state_id']) !== OrderStatusHelper::TYPE_NEW) {
+        if ($record['paid_session'] !== '' || OrderStatusHelper::getType((int) $order['order_state_id']) !== OrderStatusHelper::TYPE_NEW) {
             return ['url' => $this->confirmationUrl($order)];
         }
 
@@ -261,24 +272,29 @@ final class PaymentOrboni extends CMSPlugin implements SubscriberInterface
 
         // Pressed again for the same amount: the page still open is reused,
         // unless it has run out or is about to.
-        if ($state['session_id'] !== '' && (int) $state['amount'] === $amount && $state['currency'] === $currency) {
-            try {
-                $session = $api->getSession((string) $state['session_id']);
-                if (self::reusable($session)) {
-                    return ['url' => (string) $session['url']];
+        if ($record['session_id'] !== '' && $record['amount'] === $amount && $record['currency'] === $currency) {
+            $session = $sync->read[$record['session_id']] ?? null;
+            if ($session === null) {
+                try {
+                    $session = $api->getSession($record['session_id']);
+                } catch (ApiException $e) {
+                    $this->log(\sprintf('Order %s: could not read session %s: %s', $orderId, $record['session_id'], $e->getMessage()), true);
                 }
-            } catch (ApiException $e) {
-                $this->log(\sprintf('Order %s: could not read session %s: %s', $orderId, $state['session_id'], $e->getMessage()), true);
+            }
+            if ($session !== null && self::reusable($session)) {
+                return ['url' => (string) $session['url']];
             }
         }
 
         // Saved first: the return address carries it, and a retry must send the same body.
-        $token = $state['token'] !== '' ? (string) $state['token'] : bin2hex(random_bytes(16));
-        State::save($orderId, ['token' => $token]);
+        $token = $record['token'] !== '' ? $record['token'] : bin2hex(random_bytes(16));
+        if ($record['token'] === '') {
+            $sync->put($orderId, ['token' => $token]);
+        }
 
         // The key is kept while a try fails, so a session Orboni made for a try
         // whose answer was lost is the one the next try gets.
-        $attempt = (int) $state['attempt'] + 1;
+        $attempt = $record['attempt'] + 1;
         $body = $this->sessionBody($order, $amount, $currency, $token);
 
         try {
@@ -296,9 +312,13 @@ final class PaymentOrboni extends CMSPlugin implements SubscriberInterface
         } catch (ApiException $e) {
             $this->log(\sprintf('Order %s: Orboni refused a session (%s): %s', $orderId, $e->type, $e->getMessage()), true);
 
-            // Below the least Orboni takes: under a network's minimum, or worth under $1 in another currency.
-            if ($e->type === 'amount_too_small' || ($e->type === 'invalid_request_error' && $e->param === 'amount')) {
+            // Under a network's minimum, or worth under $1 in another currency.
+            if ($e->type === 'amount_too_small') {
                 return ['error' => Text::_('PLG_J2COMMERCE_PAYMENT_ORBONI_ERROR_MINIMUM')];
+            }
+            // Outside what Orboni takes, too small or too large.
+            if ($e->type === 'invalid_request_error' && $e->param === 'amount') {
+                return ['error' => Text::_('PLG_J2COMMERCE_PAYMENT_ORBONI_ERROR_AMOUNT')];
             }
 
             return ['error' => $unavailable];
@@ -311,20 +331,19 @@ final class PaymentOrboni extends CMSPlugin implements SubscriberInterface
         }
 
         $expires = (int) ($session['expires_at'] ?? 0) > 0 ? (int) $session['expires_at'] : time() + 3600;
-        $sessions = $state['sessions'];
-        $sessions[] = $session['id'];
-        State::save($orderId, [
+        $sync->put($orderId, [
             'session_id' => $session['id'],
             'url' => $session['url'],
-            'sessions' => $sessions,
             'amount' => $amount,
             'currency' => $currency,
             'attempt' => $attempt,
             'expires_at' => $expires,
             'checked_at' => time() - Sync::RECHECK_SECONDS + 600,
-        ]);
+            // What it was sent to pay in: another status found later was set in the store.
+            'left_status' => (int) $order['order_state_id'],
+        ], $session['id']);
         $this->setTransaction($orderId, $session['id']);
-        (new Sync($this))->note($orderId, Text::sprintf('PLG_J2COMMERCE_PAYMENT_ORBONI_NOTE_SENT', $session['id']));
+        $sync->note($orderId, Text::sprintf('PLG_J2COMMERCE_PAYMENT_ORBONI_NOTE_SENT', $session['id']));
         $this->log(\sprintf('Order %s: session %s for %s.', $orderId, $session['id'], Currencies::format($amount, $currency)));
 
         return ['url' => $session['url']];
@@ -361,54 +380,48 @@ final class PaymentOrboni extends CMSPlugin implements SubscriberInterface
     }
 
     /**
-     * The buyer is back from the payment page: the session is read once, so
-     * the order is right even before the webhook comes (or without one). Paid
-     * or on its way: J2Commerce's confirmation page, which says where the
-     * payment stands. Not yet: back to checkout with a sentence, the cart and
-     * the order as they were, to pay on the same page or another way.
+     * The buyer is back from the payment page: every page of the order is
+     * read, so the order is right even before the webhook comes (or without
+     * one). Paid or on its way: J2Commerce's confirmation page, which says
+     * where the payment stands. Not yet: back to checkout with a sentence,
+     * the cart and the order as they were, to pay on the same page or another
+     * way; or that it could not be checked just now.
      */
     private function buyerReturn(): void
     {
         $app = $this->getApplication();
         $orderId = $app->getInput()->getString('order_id', '');
         $key = $app->getInput()->getString('key', '');
-        $state = $orderId !== '' ? State::get($orderId) : null;
-        if ($state === null || $state['token'] === '' || ! hash_equals((string) $state['token'], $key)) {
+        $record = $orderId !== '' ? State::get($orderId) : null;
+        if ($record === null || $record['token'] === '' || ! hash_equals($record['token'], $key) || State::order($orderId) === null) {
             $app->enqueueMessage(Text::_('PLG_J2COMMERCE_PAYMENT_ORBONI_RETURN_UNKNOWN'), 'warning');
             $app->redirect(Uri::root());
 
             return;
         }
 
-        $session = null;
-        $secret = $this->secretKey();
-        if ($state['paid_session'] === '' && $state['session_id'] !== '' && $secret !== '') {
-            try {
-                $session = (new Api($secret))->getSession((string) $state['session_id']);
-                (new Sync($this))->applyLocked($orderId, $session);
-                $this->remember($orderId, $session);
-            } catch (ApiException $e) {
-                $this->log(\sprintf('Order %s: could not read session %s: %s', $orderId, $state['session_id'], $e->getMessage()), true);
-            }
-            $state = State::get($orderId) ?? $state;
-        }
+        $sync = new Sync($this);
+        $unread = \in_array($sync->check($orderId), [Sync::BUSY, Sync::UNAVAILABLE, Sync::FAILED], true);
+        $record = State::get($orderId) ?? $record;
+        $order = State::order($orderId);
 
-        $order = $state['order'];
         $type = OrderStatusHelper::getType((int) $order['order_state_id']);
-        if ($state['paid_session'] !== '' || $type !== OrderStatusHelper::TYPE_NEW) {
+        if ($record['paid_session'] !== '' || $type !== OrderStatusHelper::TYPE_NEW) {
             // Placed: this checkout is over, as J2Commerce ends its own.
             if ((string) $app->getUserState('j2commerce.order_id', '') === $orderId) {
                 $this->endCheckout($orderId);
             }
-            $app->setUserState('j2commerce.confirmation_plugin_html', $this->confirmationHtml($state));
+            $app->setUserState('j2commerce.confirmation_plugin_html', $this->confirmationHtml($record, $unread));
             $app->redirect($this->confirmationUrl($order));
 
             return;
         }
 
+        $session = $sync->read[$record['session_id']] ?? [];
         $payment = (string) ($session['payment_status'] ?? '');
         $status = (string) ($session['status'] ?? '');
         $message = match (true) {
+            $unread => Text::_('PLG_J2COMMERCE_PAYMENT_ORBONI_RETURN_UNREAD'),
             $payment === 'partially_paid' => Text::_('PLG_J2COMMERCE_PAYMENT_ORBONI_RETURN_PARTLY'),
             $status === 'expired' => Text::_('PLG_J2COMMERCE_PAYMENT_ORBONI_RETURN_CLOSED'),
             default => Text::_('PLG_J2COMMERCE_PAYMENT_ORBONI_RETURN_OPEN'),
@@ -427,7 +440,8 @@ final class PaymentOrboni extends CMSPlugin implements SubscriberInterface
      * sends every event of a project to each of its endpoints, and a non-2xx
      * would be sent again for days); 401 for a bad signature; 400 for a body
      * that is no event; 503 while the store cannot decide yet (no signing
-     * secret saved, Orboni not answering, the order busy) — Orboni retries.
+     * secret saved, Orboni not answering, the order busy, or J2Commerce did
+     * not save it all) — Orboni retries.
      */
     private function webhook(): void
     {
@@ -463,33 +477,29 @@ final class PaymentOrboni extends CMSPlugin implements SubscriberInterface
             $this->answer(200, 'ignored');
         }
 
-        $state = State::get($orderId);
-        if ($state === null || ! \in_array($id, $state['sessions'], true)) {
+        $record = State::get($orderId);
+        if ($record === null || ! \in_array($id, $record['sessions'], true) || State::order($orderId) === null) {
             $this->log(\sprintf('Webhook %s for session %s: no order of this store has it.', $type, $id), true);
             $this->answer(200, 'ignored');
         }
 
-        try {
-            $session = (new Api($this->secretKey()))->getSession($id);
-        } catch (ApiException $e) {
-            $this->log(\sprintf('Webhook %s, order %s: could not read session %s back: %s', $type, $orderId, $id, $e->getMessage()), true);
+        // Read back from Orboni and applied under the order's lock; the event is taken only once all of it is saved.
+        $result = (new Sync($this))->sync($orderId, $id, $type, (string) ($event['id'] ?? ''));
+        $this->log(\sprintf('Webhook %s, order %s: %s.', $type, $orderId, $result));
+        if ($result === Sync::UNAVAILABLE) {
             $this->answer(503, 'retry_later');
         }
-
-        $taken = (new Sync($this))->applyLocked($orderId, $session, $type, (string) ($event['id'] ?? ''));
-        if ($taken === null) {
-            $this->answer(503, 'busy');
+        if ($result === Sync::BUSY || $result === Sync::FAILED) {
+            $this->answer(503, $result);
         }
-        $this->remember($orderId, $session);
-
-        $this->log(\sprintf('Webhook %s, order %s: %s.', $type, $orderId, $taken ? 'applied' : 'already taken'));
-        $this->answer(200, $taken ? 'received' : 'duplicate');
+        $this->answer(200, $result);
     }
 
     /**
-     * The cron address (the settings show it): reads back the payment pages
-     * still open, in case a webhook was lost. Its key is made from the secret
-     * key, so nobody without it can make the store call Orboni.
+     * The cron address (the settings show it): reads back every page of the
+     * orders {@see State::due()} lists, in case a webhook was lost, each order
+     * on its own. Its key is made from the secret key, so nobody without it
+     * can make the store call Orboni.
      */
     private function cron(): void
     {
@@ -500,29 +510,19 @@ final class PaymentOrboni extends CMSPlugin implements SubscriberInterface
             $this->answer(403, 'bad_key');
         }
 
-        $api = new Api($secret);
         $sync = new Sync($this);
         $read = 0;
-        foreach (State::open(self::CRON_BATCH) as $orderId) {
-            $state = State::get($orderId);
-            if ($state === null || $state['session_id'] === '') {
-                State::save($orderId, ['checked_at' => time()]);
-
-                continue;
-            }
-            State::save($orderId, ['checked_at' => time()]);
-            $read++;
-
+        foreach (State::due(self::CRON_BATCH) as $orderId) {
             try {
-                $session = $api->getSession((string) $state['session_id']);
-            } catch (ApiException $e) {
-                $this->log(\sprintf('Order %s: the cron could not read session %s: %s', $orderId, $state['session_id'], $e->getMessage()), true);
-
-                continue;
+                State::save($orderId, ['checked_at' => time()]);
+                $read++;
+                $result = $sync->check($orderId);
+                if (\in_array($result, [Sync::BUSY, Sync::UNAVAILABLE, Sync::FAILED], true)) {
+                    $this->log(\sprintf('Order %s: the cron could not read it back (%s); the next run tries again.', $orderId, $result), true);
+                }
+            } catch (\Throwable $e) {
+                $this->log(\sprintf('Order %s: the cron could not read it back: %s', $orderId, $e->getMessage()), true);
             }
-
-            $sync->applyLocked($orderId, $session);
-            $this->remember($orderId, $session);
         }
 
         $this->answer(200, 'read '.$read);
@@ -531,7 +531,8 @@ final class PaymentOrboni extends CMSPlugin implements SubscriberInterface
     /**
      * Paid: what J2Commerce does after any payment — its after-payment
      * listeners, the order emails — and the cart emptied, wherever the buyer
-     * is. Each step on its own: a failing one must not undo a paid order.
+     * is, once the payment is saved ({@see Sync}). Each step on its own: a
+     * failing one must not undo a paid order.
      */
     public function afterPaid(object $orderTable): void
     {
@@ -631,7 +632,7 @@ final class PaymentOrboni extends CMSPlugin implements SubscriberInterface
         return rtrim(Uri::root(), '/').'/index.php?option=com_ajax&group=j2commerce&plugin=payment_orboni&format=raw&task='.$task;
     }
 
-    private function secretKey(): string
+    public function secretKey(): string
     {
         return trim((string) $this->params->get('secret_key', ''));
     }
@@ -679,19 +680,24 @@ final class PaymentOrboni extends CMSPlugin implements SubscriberInterface
     /**
      * Where the payment stands, for J2Commerce's confirmation page: nothing
      * once it is paid (J2Commerce says so itself), a sentence while it is on
-     * its way or held.
+     * its way or held, or that it could not be checked just now.
      *
-     * @param  array<string, mixed>  $state
+     * @param  array<string, mixed>  $record  {@see State::get()}
      */
-    private function confirmationHtml(array $state): string
+    private function confirmationHtml(array $record, bool $unread): string
     {
-        if ($state['paid_session'] !== '') {
+        if ($record['paid_session'] !== '') {
             return '';
         }
-        $parts = explode(':', (string) $state['state']);
-        $message = ($parts[2] ?? '') === 'held'
-            ? Text::_('PLG_J2COMMERCE_PAYMENT_ORBONI_RETURN_HELD')
-            : Text::_('PLG_J2COMMERCE_PAYMENT_ORBONI_RETURN_PROCESSING');
+        $held = false;
+        foreach ($record['states'] as $state) {
+            $held = $held || (explode(':', (string) $state, 2)[1] ?? '') === 'held';
+        }
+        $message = match (true) {
+            $unread => Text::_('PLG_J2COMMERCE_PAYMENT_ORBONI_RETURN_UNREAD'),
+            $held => Text::_('PLG_J2COMMERCE_PAYMENT_ORBONI_RETURN_HELD'),
+            default => Text::_('PLG_J2COMMERCE_PAYMENT_ORBONI_RETURN_PROCESSING'),
+        };
 
         return '<div class="alert alert-info">'.htmlspecialchars($message, ENT_QUOTES, 'UTF-8').'</div>';
     }
@@ -708,21 +714,6 @@ final class PaymentOrboni extends CMSPlugin implements SubscriberInterface
     private function checkoutUrl(): string
     {
         return Route::_('index.php?option=com_j2commerce&view=checkout', false, Route::TLS_IGNORE, true);
-    }
-
-    /**
-     * The page's address and close time, kept for a later press of the button.
-     *
-     * @param  array<string, mixed>  $session
-     */
-    private function remember(string $orderId, array $session): void
-    {
-        if (isset($session['url'], $session['expires_at']) && \is_string($session['url'])) {
-            $state = State::get($orderId);
-            if ($state !== null && $state['session_id'] === (string) ($session['id'] ?? '')) {
-                State::save($orderId, ['url' => $session['url'], 'expires_at' => (int) $session['expires_at']]);
-            }
-        }
     }
 
     private function payment(): Payment

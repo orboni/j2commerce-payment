@@ -13,24 +13,32 @@ namespace Orboni\Plugin\J2commerce\PaymentOrboni;
 
 use Joomla\CMS\Factory;
 use Joomla\Database\DatabaseInterface;
-use Joomla\Database\ParameterType;
 
 /**
  * What the plugin keeps about an order, in its own table
- * (`#__orboni_j2commerce`, one row per J2Commerce order number): the current
- * payment page and every earlier one (a buyer may still pay an older page),
- * what was last applied, the webhook events taken, the session that paid the
- * order, and the buyer's key back to the store. Not in the order's own
- * `order_params`: J2Commerce writes the whole order row again when the
- * buyer goes back and confirms, and a page they had already opened would
- * then lead nowhere.
+ * (`#__orboni_j2commerce`, one row per J2Commerce order number): every
+ * payment page made for the order (a buyer may still pay an older one), what
+ * was applied of each, the webhook events taken, the page that paid the
+ * order, the status this plugin left the order in, and the buyer's key back
+ * to the store. Not in the order's own `order_params`: J2Commerce writes the
+ * whole order row again when the buyer goes back and confirms.
+ *
+ * Most of it is one JSON column, `data`, read and written whole: what
+ * changes it runs under the order's lock ({@see Sync}). The columns the cron
+ * reads are written on their own.
  */
 class State
 {
+    public const TABLE = '#__orboni_j2commerce';
+
+    /** What `data` holds. */
     public const DEFAULTS = [
         'token' => '', 'session_id' => '', 'url' => '', 'sessions' => [], 'amount' => 0, 'currency' => '', 'attempt' => 0,
-        'state' => '', 'paid_session' => '', 'events' => [], 'finished' => false,
+        'states' => [], 'paid_session' => '', 'events' => [], 'finished' => false, 'step' => '', 'left_status' => 0, 'after' => '',
     ];
+
+    /** The table's own columns. */
+    public const COLUMNS = ['expires_at', 'checked_at', 'settled_at'];
 
     /** The order's fields the plugin reads, from `#__j2commerce_orders`. */
     private const ORDER_FIELDS = [
@@ -38,40 +46,57 @@ class State
         'currency_code', 'currency_value', 'user_email', 'user_id', 'token', 'cart_id', 'created_on',
     ];
 
+    /** Whether this request has seen the table as 1.0.2 needs it. */
+    private static bool $table = false;
+
     /**
-     * The plugin's state for an order, with the order's own fields under
-     * `order` — null for an order that does not exist.
+     * The order's record, or null for an order the plugin never sent to pay.
      *
      * @return array<string, mixed>|null
      */
     public static function get(string $orderId): ?array
     {
-        $order = self::order($orderId);
-        if ($order === null) {
+        if ($orderId === '') {
+            return null;
+        }
+        $row = self::row($orderId);
+        if ($row === null) {
             return null;
         }
 
-        $state = self::DEFAULTS;
-        $state['expires_at'] = 0;
-        $state['checked_at'] = 0;
-        $row = self::row($orderId);
-        if ($row !== null) {
-            $data = json_decode((string) $row['data'], true);
-            foreach (self::DEFAULTS as $key => $default) {
-                if (\is_array($data) && \array_key_exists($key, $data)) {
-                    $state[$key] = \is_array($default) ? (array) $data[$key] : $data[$key];
-                }
+        $data = json_decode((string) $row['data'], true);
+        $data = \is_array($data) ? $data : [];
+        // 1.0.1 kept the last state applied, "id:status:payment_status", as that page's.
+        if (! isset($data['states']) && ! empty($data['state'])) {
+            $last = explode(':', (string) $data['state'], 2);
+            if (\count($last) === 2 && $last[0] !== '') {
+                $data['states'] = [$last[0] => $last[1]];
             }
-            $state['expires_at'] = (int) $row['expires_at'];
-            $state['checked_at'] = (int) $row['checked_at'];
         }
-        $state['order'] = $order;
 
-        return $state;
+        $record = [];
+        foreach (self::DEFAULTS as $key => $default) {
+            $value = \array_key_exists($key, $data) ? $data[$key] : $default;
+            $record[$key] = match (true) {
+                \is_array($default) => (array) $value,
+                \is_int($default) => (int) $value,
+                \is_bool($default) => (bool) $value,
+                default => (string) $value,
+            };
+        }
+        foreach (self::COLUMNS as $column) {
+            $record[$column] = (int) $row[$column];
+        }
+
+        return $record;
     }
 
     /**
-     * @param  array<string, mixed>  $fields  names of {@see DEFAULTS}, and `expires_at` / `checked_at`
+     * Saves the fields given, and only them: names of {@see DEFAULTS} (kept
+     * in `data`, read and written whole: only under the order's lock) and of
+     * {@see COLUMNS}. A row is made when there is none.
+     *
+     * @param  array<string, mixed>  $fields
      */
     public static function save(string $orderId, array $fields): void
     {
@@ -79,82 +104,78 @@ class State
         $row = self::row($orderId);
         $data = $row !== null ? json_decode((string) $row['data'], true) : [];
         $data = \is_array($data) ? $data : [];
-        $expires = $row !== null ? (int) $row['expires_at'] : 0;
-        $checked = $row !== null ? (int) $row['checked_at'] : 0;
+        unset($data['state']);
 
+        $columns = [];
+        $changed = false;
         foreach ($fields as $key => $value) {
-            if ($key === 'expires_at') {
-                $expires = (int) $value;
-            } elseif ($key === 'checked_at') {
-                $checked = (int) $value;
+            if (\in_array($key, self::COLUMNS, true)) {
+                $columns[$key] = (int) $value;
             } elseif (\array_key_exists($key, self::DEFAULTS)) {
                 if ($key === 'sessions') {
-                    $value = array_values(array_unique((array) $value));
+                    $value = array_values(array_unique(array_map('strval', (array) $value)));
                 } elseif ($key === 'events') {
                     $value = array_values((array) $value);
+                } elseif ($key === 'states') {
+                    $value = (object) (array) $value;
                 }
                 $data[$key] = $value;
+                $changed = true;
             }
         }
-
-        // Read back by the cron while a page may still be paid and nothing has finished the order.
-        $open = empty($data['finished']) && ($data['session_id'] ?? '') !== '' ? 1 : 0;
-        $json = (string) json_encode($data);
+        if ($changed || $row === null) {
+            // Read back by the cron as unpaid while it has a page and nothing has finished it.
+            $columns['open'] = empty($data['finished']) && (string) ($data['paid_session'] ?? '') === '' && (string) ($data['session_id'] ?? '') !== '' ? 1 : 0;
+            $columns['data'] = (string) json_encode((object) $data);
+        }
+        if ($columns === []) {
+            return;
+        }
 
         if ($row === null) {
-            $now = time();
+            $columns += ['expires_at' => 0, 'checked_at' => 0, 'settled_at' => 0, 'created_at' => time()];
             $query = $db->getQuery(true)
-                ->insert($db->quoteName('#__orboni_j2commerce'))
-                ->columns($db->quoteName(['order_id', 'data', 'open', 'expires_at', 'checked_at', 'created_at']))
-                ->values(':order, :data, :open, :expires, :checked, :created')
-                ->bind(':order', $orderId)
-                ->bind(':data', $json)
-                ->bind(':open', $open, ParameterType::INTEGER)
-                ->bind(':expires', $expires, ParameterType::INTEGER)
-                ->bind(':checked', $checked, ParameterType::INTEGER)
-                ->bind(':created', $now, ParameterType::INTEGER);
+                ->insert($db->quoteName(self::TABLE))
+                ->columns($db->quoteName(array_merge(['order_id'], array_keys($columns))))
+                ->values(implode(', ', array_merge([$db->quote($orderId)], array_map(
+                    static fn ($name, $value) => $name === 'data' ? $db->quote((string) $value) : (string) (int) $value,
+                    array_keys($columns),
+                    $columns
+                ))));
         } else {
             $query = $db->getQuery(true)
-                ->update($db->quoteName('#__orboni_j2commerce'))
-                ->set($db->quoteName('data').' = :data')
-                ->set($db->quoteName('open').' = :open')
-                ->set($db->quoteName('expires_at').' = :expires')
-                ->set($db->quoteName('checked_at').' = :checked')
-                ->where($db->quoteName('order_id').' = :order')
-                ->bind(':data', $json)
-                ->bind(':open', $open, ParameterType::INTEGER)
-                ->bind(':expires', $expires, ParameterType::INTEGER)
-                ->bind(':checked', $checked, ParameterType::INTEGER)
-                ->bind(':order', $orderId);
+                ->update($db->quoteName(self::TABLE))
+                ->where($db->quoteName('order_id').' = '.$db->quote($orderId));
+            foreach ($columns as $name => $value) {
+                $query->set($db->quoteName($name).' = '.($name === 'data' ? $db->quote((string) $value) : (string) (int) $value));
+            }
         }
         $db->setQuery($query)->execute();
     }
 
     /**
-     * Orders whose payment page may still be paid, least recently read first:
-     * a page closed less than two days ago, made in the last fourteen, not
-     * read in the last 50 minutes. A new page counts as read 40 minutes
-     * before it was made, so its first check comes ten minutes after.
+     * What the cron reads back, the longest unread first: orders not paid,
+     * until three days after their page closed, every 50 minutes; and paid
+     * ones (or ones whose payment left the chain) for two days, every six
+     * hours. A new page counts as read 40 minutes before it was made, so its
+     * first check comes ten minutes after it.
      *
      * @return list<string>
      */
-    public static function open(int $limit): array
+    public static function due(int $limit): array
     {
+        self::table();
         $db = self::db();
-        $since = time() - 14 * 86400;
-        $closed = time() - 2 * 86400;
-        $read = time() - Sync::RECHECK_SECONDS;
+        $now = time();
         $query = $db->getQuery(true)
             ->select($db->quoteName('order_id'))
-            ->from($db->quoteName('#__orboni_j2commerce'))
-            ->where($db->quoteName('open').' = 1')
-            ->where($db->quoteName('created_at').' > :since')
-            ->where($db->quoteName('expires_at').' > :closed')
-            ->where($db->quoteName('checked_at').' < :read')
-            ->order($db->quoteName('checked_at').' ASC')
-            ->bind(':since', $since, ParameterType::INTEGER)
-            ->bind(':closed', $closed, ParameterType::INTEGER)
-            ->bind(':read', $read, ParameterType::INTEGER);
+            ->from($db->quoteName(self::TABLE))
+            ->where('(('.$db->quoteName('open').' = 1'
+                .' AND '.$db->quoteName('expires_at').' > '.($now - Sync::OPEN_SECONDS)
+                .' AND '.$db->quoteName('checked_at').' < '.($now - Sync::RECHECK_SECONDS).')'
+                .' OR ('.$db->quoteName('settled_at').' > '.($now - Sync::SETTLED_SECONDS)
+                .' AND '.$db->quoteName('checked_at').' < '.($now - Sync::SETTLED_RECHECK_SECONDS).'))')
+            ->order($db->quoteName('checked_at').' ASC');
 
         return array_map('strval', (array) $db->setQuery($query, 0, $limit)->loadColumn());
     }
@@ -181,14 +202,45 @@ class State
     }
 
     /**
+     * The table as this version needs it: made when it is missing, and the
+     * column 1.0.2 added when the update's SQL did not run.
+     */
+    public static function table(): void
+    {
+        if (self::$table) {
+            return;
+        }
+        $db = self::db();
+        if (! \in_array($db->replacePrefix(self::TABLE), (array) $db->getTableList(), true)) {
+            $db->setQuery('CREATE TABLE IF NOT EXISTS '.$db->quoteName(self::TABLE).' ('
+                .'`order_id` varchar(255) NOT NULL,'
+                .'`data` mediumtext NOT NULL,'
+                .'`open` tinyint NOT NULL DEFAULT 1,'
+                .'`expires_at` int NOT NULL DEFAULT 0,'
+                .'`checked_at` int NOT NULL DEFAULT 0,'
+                .'`created_at` int NOT NULL DEFAULT 0,'
+                .'`settled_at` int NOT NULL DEFAULT 0,'
+                .'PRIMARY KEY (`order_id`),'
+                .'KEY `idx_open_checked` (`open`, `checked_at`),'
+                .'KEY `idx_settled` (`settled_at`)'
+                .') ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci')->execute();
+        } elseif (! \array_key_exists('settled_at', $db->getTableColumns(self::TABLE))) {
+            $db->setQuery('ALTER TABLE '.$db->quoteName(self::TABLE)
+                .' ADD COLUMN `settled_at` int NOT NULL DEFAULT 0, ADD KEY `idx_settled` (`settled_at`)')->execute();
+        }
+        self::$table = true;
+    }
+
+    /**
      * @return array<string, mixed>|null
      */
     private static function row(string $orderId): ?array
     {
+        self::table();
         $db = self::db();
         $query = $db->getQuery(true)
-            ->select($db->quoteName(['data', 'expires_at', 'checked_at']))
-            ->from($db->quoteName('#__orboni_j2commerce'))
+            ->select($db->quoteName(array_merge(['data'], self::COLUMNS)))
+            ->from($db->quoteName(self::TABLE))
             ->where($db->quoteName('order_id').' = :order')
             ->bind(':order', $orderId);
         $row = $db->setQuery($query)->loadAssoc();

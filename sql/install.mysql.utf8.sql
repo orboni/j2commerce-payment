@@ -6,6 +6,8 @@ CREATE TABLE IF NOT EXISTS `#__orboni_j2commerce` (
   `expires_at` int NOT NULL DEFAULT 0,
   `checked_at` int NOT NULL DEFAULT 0,
   `created_at` int NOT NULL DEFAULT 0,
+  `settled_at` int NOT NULL DEFAULT 0,
   PRIMARY KEY (`order_id`),
-  KEY `idx_open_checked` (`open`, `checked_at`)
+  KEY `idx_open_checked` (`open`, `checked_at`),
+  KEY `idx_settled` (`settled_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
